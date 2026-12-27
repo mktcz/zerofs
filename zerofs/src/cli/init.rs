@@ -287,8 +287,8 @@ impl StartupContext {
     }
 
     /// Elect a runtime role from durable ownership and peer Hello responses.
-    /// The recorded latest writer and configured standby wait on ambiguous peer
-    /// silence. Only a writer elected here may open the database.
+    /// Ambiguous on a store that has had a writer, and for a configured standby, so
+    /// both wait. Only a writer elected here may open the database.
     async fn become_writer(&mut self) -> Result<()> {
         debug_assert!(self.opening.is_none());
         self.recovering_handoff = false;
@@ -357,9 +357,7 @@ impl StartupContext {
                 )
                 .await
                 .context("HA: cannot resolve a boot role without the ownership record")?;
-                let was_latest = ownership
-                    .latest_writer()
-                    .is_some_and(|(_, node)| node == params.node_id);
+                let latest_writer = ownership.latest_writer();
                 let unresolved_handoff = matches!(
                     ownership.phase(),
                     Some(
@@ -383,11 +381,9 @@ impl StartupContext {
                     }
                     None => {}
                 }
-                if was_latest && !all_answered {
-                    // This node was the last writer and a peer is silent. That peer
-                    // may be live behind a partition, holding this node's acked
-                    // writes in its RAM tail or already promoted; electing would
-                    // abandon the tail or fence the live writer.
+                if latest_writer.is_some() && !all_answered {
+                    // The silent peer may be live behind a partition, with acked
+                    // writes that nobody else has. Electing would lose them.
                     if silent_rounds.is_multiple_of(20) {
                         tracing::warn!(
                             "HA {}: the durable ownership record makes peer silence ambiguous \
@@ -403,7 +399,7 @@ impl StartupContext {
                     continue;
                 }
                 if config_leader {
-                    lead = true; // configured leader, no active peer: lead
+                    lead = true; // no active peer, or a silent one on an unused store
                     break;
                 }
                 if any_reachable {
