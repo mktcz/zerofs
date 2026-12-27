@@ -14,6 +14,7 @@ use crate::fs::store::{DirectoryStore, ExtentStore, InodeStore, OrphanStore, Tom
 use crate::fs::tracing::AccessTracer;
 use crate::fs::write_coordinator::WriteCoordinator;
 use crate::fs::{STATS_SHARDS, ZeroFS, get_current_time, get_current_uid_gid};
+use crate::manifest_publication::ManifestPublication;
 use crate::object_trace::ObjectTracer;
 use crate::replication::LineageProof;
 use crate::segment_store::SegmentStore;
@@ -184,6 +185,10 @@ impl ZeroFS {
                 Box::pin(async move { es.seal_open().await })
             })
         });
+        flush_coordinator.set_rotator({
+            let es = extent_store.clone();
+            Arc::new(move || es.begin_seal())
+        });
         // Carry the durability lineage only across a coverage-proven, untainted
         // takeover; otherwise regenerate it. This must precede starting the
         // commit worker, which records any later Solo taint.
@@ -292,6 +297,14 @@ impl ZeroFS {
         Ok(token)
     }
 
+    /// Installs the state shared with SlateDB's writer and compactor object-store
+    /// wrappers, once at startup. Commits then go on while a flush uploads.
+    pub fn set_manifest_publication(&self, publication: ManifestPublication) {
+        self.flush_coordinator
+            .set_manifest_publication(publication.clone());
+        let _ = self.db.manifest_publication.set(publication);
+    }
+
     /// Global client durability barrier (NFS COMMIT, NBD flush, and internal
     /// callers). A no-op when `ignore_fsync` is set.
     pub async fn client_fsync(&self) -> Result<(), FsError> {
@@ -349,23 +362,48 @@ impl ZeroFS {
 
     #[cfg(test)]
     pub async fn new_in_memory_with_sync_writes(sync_writes: bool) -> anyhow::Result<Self> {
+        let object_store = slatedb::object_store::memory::InMemory::new();
+        Self::new_on(Arc::new(object_store), sync_writes).await
+    }
+
+    /// Opens the test database in `object_store`, and flushes like the server does.
+    #[cfg(test)]
+    pub(crate) async fn new_on(
+        object_store: Arc<dyn slatedb::object_store::ObjectStore>,
+        sync_writes: bool,
+    ) -> anyhow::Result<Self> {
         use crate::block_transformer::ZeroFsBlockTransformer;
         use crate::config::CompressionConfig;
+        use crate::manifest_publication::{
+            COORDINATED_L0_SST_SIZE_BYTES, COORDINATED_MAX_UNFLUSHED_BYTES,
+            ManifestPublicationStore,
+        };
         use slatedb::BlockTransformer;
         use slatedb::DbBuilder;
         use slatedb::object_store::path::Path;
 
         let test_key = [0u8; 32];
-        let object_store = slatedb::object_store::memory::InMemory::new();
-        let object_store: Arc<dyn slatedb::object_store::ObjectStore> = Arc::new(object_store);
-
         let block_transformer: Arc<dyn BlockTransformer> =
             ZeroFsBlockTransformer::try_new_arc(&test_key, CompressionConfig::default())
                 .expect("test key should be lockable");
 
         let db_path = Path::from("test_slatedb");
+        let publication = ManifestPublication::new();
+        let store = Arc::new(ManifestPublicationStore::new(
+            object_store.clone(),
+            db_path.clone(),
+            publication.clone(),
+        ));
         let slatedb = Arc::new(
-            DbBuilder::new(db_path, object_store.clone())
+            DbBuilder::new(db_path, store)
+                .with_settings(slatedb::config::Settings {
+                    wal_enabled: false,
+                    l0_sst_size_bytes: COORDINATED_L0_SST_SIZE_BYTES,
+                    max_unflushed_bytes: COORDINATED_MAX_UNFLUSHED_BYTES,
+                    l0_max_ssts: 256,
+                    l0_max_ssts_per_key: 256,
+                    ..Default::default()
+                })
                 .with_block_transformer(block_transformer)
                 .with_filter_policies(crate::fs::filter_policy::filter_policies())
                 .with_segment_extractor(Arc::new(crate::segment_extractor::ZeroFsSegmentExtractor))
@@ -379,7 +417,7 @@ impl ZeroFS {
             CompressionConfig::default(),
         )
         .expect("test key should be lockable");
-        Self::new_with_slatedb(
+        let fs = Self::new_with_slatedb(
             SlateDbHandle::ReadWrite(slatedb),
             u64::MAX,
             None,
@@ -387,7 +425,9 @@ impl ZeroFS {
             object_store,
             segment_codec,
         )
-        .await
+        .await?;
+        fs.set_manifest_publication(publication);
+        Ok(fs)
     }
 
     #[cfg(test)]

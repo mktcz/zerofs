@@ -32,6 +32,8 @@ pub struct FaultControls {
     truncate_bytes: AtomicUsize,
     gets: AtomicUsize,
     puts: AtomicUsize,
+    /// `put` calls to paths with this prefix wait until it changes.
+    held_puts: tokio::sync::watch::Sender<Option<&'static str>>,
 }
 
 impl FaultControls {
@@ -51,6 +53,11 @@ impl FaultControls {
     pub fn truncate_gets(&self, n: usize, by: usize) {
         self.truncate_bytes.store(by, Ordering::SeqCst);
         self.truncate_next_gets.store(n, Ordering::SeqCst);
+    }
+    /// Hold back `put` calls to paths with `prefix`, or with `None` let all continue.
+    /// Other faults apply once they continue.
+    pub fn hold_puts(&self, prefix: Option<&'static str>) {
+        self.held_puts.send_replace(prefix);
     }
     pub fn get_count(&self) -> usize {
         self.gets.load(Ordering::SeqCst)
@@ -121,6 +128,9 @@ impl ObjectStore for FaultStore {
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         self.ctl.puts.fetch_add(1, Ordering::SeqCst);
+        let held = |prefix: &Option<&str>| prefix.is_some_and(|p| location.as_ref().starts_with(p));
+        let mut holds = self.ctl.held_puts.subscribe();
+        let _ = holds.wait_for(|prefix| !held(prefix)).await;
         self.check_writable("put")?;
         if take_one(&self.ctl.fail_next_puts) {
             return Err(Self::transient("put"));

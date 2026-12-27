@@ -10,12 +10,14 @@ use super::reclaim::SMALL_SEGMENT_BYTES;
 use super::{ExtentStore, PARALLEL_EXTENT_OPS, ZERO_EXTENT};
 use crate::db::Transaction;
 use crate::frame_codec::Compressed;
+use crate::fs::flush_coordinator::SealPut;
 use crate::fs::inode::InodeId;
 use crate::fs::write_coordinator::LockedMutation;
 use crate::fs::{EXTENT_SIZE, FsError};
 use crate::replication::ReplOp;
 use crate::segment::{DirEntry, FrameLoc, LEN_PREFIX, Segid};
 use bytes::{Buf, Bytes, BytesMut};
+use futures::FutureExt;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use slatedb::object_store::PutPayload;
 use std::collections::{HashMap, HashSet};
@@ -341,6 +343,87 @@ impl ExtentStore {
                 .map_err(|_| FsError::IoError)?;
             self.sealing.lock().unwrap().remove(&segid);
         }
+        Ok(())
+    }
+
+    /// [`Self::seal_open`] in two parts: the call rotates the open buffer, under the
+    /// flush barrier, and the future makes it and every earlier segment durable.
+    ///
+    /// The caller must not hold a seal permit: a writer waits for one while its
+    /// transaction holds `extent_ref_barrier`.
+    pub(crate) fn begin_seal(&self) -> Result<SealPut, FsError> {
+        let current = {
+            let mut open = self.open.lock().unwrap();
+            if open.dir.is_empty() {
+                None
+            } else {
+                #[cfg(feature = "failpoints")]
+                fail_point!(fp::SEAL_OPEN_FAIL, |_| Err(FsError::IoError));
+                let sealed_dir = crate::segment::seal_directory(&self.codec, open.segid, &open.dir)
+                    .map_err(|_| FsError::IoError)?;
+                Some(self.rotate_open_segment(&mut open, sealed_dir))
+            }
+        };
+        let current = current.map(|(segid, payload, small)| {
+            if small {
+                self.record_reclaim_activity();
+            }
+            (segid, payload)
+        });
+        let own = current.as_ref().map(|(segid, _)| *segid);
+        let earlier: Vec<Segid> = self
+            .sealing
+            .lock()
+            .unwrap()
+            .keys()
+            .copied()
+            .filter(|segid| Some(*segid) != own)
+            .collect();
+        // Queue for the permits now, ahead of later background seals, which needn't be
+        // waited for.
+        let mut ended =
+            Box::pin(Arc::clone(&self.seal_sem).acquire_many_owned(MAX_INFLIGHT_SEALS as u32));
+        let have_ended = earlier.is_empty() || ended.as_mut().now_or_never().is_some();
+        let store = self.clone();
+        Ok(Box::pin(async move {
+            let put_current = async {
+                match current {
+                    Some((segid, payload)) => store.put_sealed(segid, payload).await,
+                    None => Ok(()),
+                }
+            };
+            let put_earlier = async {
+                if earlier.is_empty() {
+                    return Ok(());
+                }
+                // Every background seal that was in flight has ended once all
+                // permits were free. Those still in `sealing` have failed.
+                if !have_ended {
+                    drop(ended.await.map_err(|_| FsError::IoError)?);
+                }
+                for segid in earlier {
+                    let payload = store
+                        .sealing
+                        .lock()
+                        .unwrap()
+                        .get(&segid)
+                        .map(|segment| segment.payload.clone());
+                    if let Some(payload) = payload {
+                        store.put_sealed(segid, payload).await?;
+                    }
+                }
+                Ok(())
+            };
+            tokio::try_join!(put_current, put_earlier).map(|_| ())
+        }))
+    }
+
+    async fn put_sealed(&self, segid: Segid, payload: PutPayload) -> Result<(), FsError> {
+        self.segments
+            .put_segment(segid, payload)
+            .await
+            .map_err(|_| FsError::IoError)?;
+        self.sealing.lock().unwrap().remove(&segid);
         Ok(())
     }
 
@@ -1148,6 +1231,29 @@ mod tests {
             store.read(1, 0, n as u64).await.unwrap().as_ref(),
             model.as_slice()
         );
+    }
+
+    #[tokio::test]
+    async fn a_flush_does_not_wait_for_later_seals() {
+        let (store, db) = make().await;
+        let mut model = Vec::new();
+        write_and_check(&store, &db, &mut model, 0, b"data").await;
+        // Model a slow PUT of an earlier segment, of which only `sealing` is left.
+        let earlier = store.seal_sem.clone().try_acquire_owned().unwrap();
+        drop(store.begin_seal().unwrap());
+        assert_eq!(store.sealing.lock().unwrap().len(), 1);
+
+        let flush = store.begin_seal().unwrap();
+        assert!(
+            store.seal_sem.try_acquire().is_err(),
+            "a later seal goes first"
+        );
+        drop(earlier);
+        tokio::time::timeout(std::time::Duration::from_secs(5), flush)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(store.seals_quiet());
     }
 
     #[tokio::test]

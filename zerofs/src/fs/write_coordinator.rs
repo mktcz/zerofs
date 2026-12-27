@@ -675,19 +675,8 @@ mod tests {
     use super::*;
     use crate::fs::ZeroFS;
     use crate::fs::inode::{Inode, test_file_inode};
+    use crate::fs::test_util::{FATAL_WRITE_TEST_LOCK, PanicOnFatalWrite};
     use bytes::Bytes;
-
-    /// `DST_PANIC_ON_WRITE_ERROR` is process-global, so fatal-path unit tests
-    /// must not toggle it concurrently.
-    static FATAL_WRITE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    struct PanicOnFatalWrite(bool);
-
-    impl Drop for PanicOnFatalWrite {
-        fn drop(&mut self) {
-            crate::db::DST_PANIC_ON_WRITE_ERROR.store(self.0, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
 
     async fn make_fs() -> ZeroFS {
         ZeroFS::new_in_memory().await.unwrap()
@@ -1484,9 +1473,7 @@ mod tests {
         // Suspend after peer admission and before peer append.
         lease.suspend_for_tests();
         assert!(!fs.db.permits_successful_response());
-        let previous =
-            crate::db::DST_PANIC_ON_WRITE_ERROR.swap(true, std::sync::atomic::Ordering::SeqCst);
-        let _fatal_guard = PanicOnFatalWrite(previous);
+        let _fatal_guard = PanicOnFatalWrite::new();
         resume.notify_one();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
@@ -1628,9 +1615,7 @@ mod tests {
             "the blocked reconnect must leave the database at the applied Solo prefix"
         );
 
-        let previous =
-            crate::db::DST_PANIC_ON_WRITE_ERROR.swap(true, std::sync::atomic::Ordering::SeqCst);
-        let _fatal_guard = PanicOnFatalWrite(previous);
+        let _fatal_guard = PanicOnFatalWrite::new();
         lease.revoke();
         drop(barrier);
 

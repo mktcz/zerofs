@@ -375,8 +375,29 @@ pub struct Db {
     /// the un-PUT open buffer: a commit that overlaps a flush lands *after* it, so
     /// its pointer is never in the flushed set referencing an un-sealed segment.
     flush_barrier: Arc<tokio::sync::RwLock<()>>,
+    /// One seal+flush at a time. Taken before the barrier.
+    flush_serial: Arc<tokio::sync::Mutex<()>>,
+    /// Whether a flush uploads while commits go on. See [`MAX_BYTES_DURING_FLUSH`].
+    flushing: Arc<tokio::sync::watch::Sender<bool>>,
+    /// Set at startup, for the segment cleaner. The flush coordinator has it too.
+    pub(crate) manifest_publication:
+        std::sync::OnceLock<crate::manifest_publication::ManifestPublication>,
     /// Rejects cache hits and writers once local close begins.
     closing: AtomicBool,
+}
+
+/// How much commits can add to the memtable while a flush uploads, however long that
+/// takes. SlateDB's own limit would block a commit that holds the flush barrier.
+pub(crate) const MAX_BYTES_DURING_FLUSH: usize = if cfg!(test) { 1 << 20 } else { 256 << 20 };
+
+/// While it exists, a flush uploads and commits are limited.
+#[must_use]
+pub(crate) struct Flushing(Arc<tokio::sync::watch::Sender<bool>>);
+
+impl Drop for Flushing {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
 }
 
 /// Admission to one database write while holding the flush barrier's read side.
@@ -414,6 +435,9 @@ impl Db {
             lease: None,
             status,
             flush_barrier: Arc::new(tokio::sync::RwLock::new(())),
+            flush_serial: Arc::new(tokio::sync::Mutex::new(())),
+            flushing: Arc::default(),
+            manifest_publication: std::sync::OnceLock::new(),
             closing: AtomicBool::new(false),
         }
     }
@@ -425,6 +449,9 @@ impl Db {
             lease: None,
             status: None,
             flush_barrier: Arc::new(tokio::sync::RwLock::new(())),
+            flush_serial: Arc::new(tokio::sync::Mutex::new(())),
+            flushing: Arc::default(),
+            manifest_publication: std::sync::OnceLock::new(),
             closing: AtomicBool::new(false),
         }
     }
@@ -433,6 +460,32 @@ impl Db {
     /// the *write* lock across `seal_open()` + `flush()`; commits hold a read lock.
     pub fn flush_barrier(&self) -> Arc<tokio::sync::RwLock<()>> {
         Arc::clone(&self.flush_barrier)
+    }
+
+    /// Whoever flushes holds this throughout, and takes it before the barrier.
+    pub(crate) fn flush_serial(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.flush_serial)
+    }
+
+    /// Start to flush all commits so far. The caller holds the flush barrier, and may
+    /// release it before the future, which waits until they are durable.
+    pub(crate) async fn begin_flush(&self) -> Result<impl Future<Output = ()> + use<>> {
+        self.check_internal_lease().await?;
+        self.check_closing()?;
+        let flush = match &self.inner {
+            SlateDbHandle::ReadWrite(db) => match db.begin_flush().await {
+                Ok(flush) => Some(flush),
+                Err(e) => exit_on_write_error(e),
+            },
+            _ => None,
+        };
+        Ok(async move {
+            if let Some(flush) = flush
+                && let Err(e) = flush.wait().await
+            {
+                exit_on_write_error(e);
+            }
+        })
     }
 
     /// Latest SlateDB sequence durably published to object storage.
@@ -725,6 +778,7 @@ impl Db {
             return Err(FsError::ReadOnlyFilesystem.into());
         }
         self.check_internal_lease().await?;
+        self.wait_for_room().await;
         // Read side of the flush barrier: a commit overlapping a seal+flush waits
         // for it, so its pointer lands after the flush, never in the flushed set.
         let flush_guard = self.flush_barrier.read().await;
@@ -735,6 +789,26 @@ impl Db {
             db: self,
             _flush_guard: flush_guard,
         })
+    }
+
+    /// Limits the commits until all uploads of a flush have ended. The caller holds
+    /// `flush_serial`.
+    pub(crate) fn limit_commits(&self) -> Flushing {
+        self.flushing.send_replace(true);
+        Flushing(Arc::clone(&self.flushing))
+    }
+
+    /// Waits while the commits during a flush take up too much memory. The caller must
+    /// not hold the flush barrier.
+    async fn wait_for_room(&self) {
+        let SlateDbHandle::ReadWrite(db) = &self.inner else {
+            return;
+        };
+        let mut flushing = self.flushing.subscribe();
+        while *flushing.borrow_and_update()
+            && db.active_memtable_bytes() >= MAX_BYTES_DURING_FLUSH
+            && flushing.changed().await.is_ok()
+        {}
     }
 
     async fn write_admitted(&self, batch: WriteBatch, options: &WriteOptions) -> Result<u64> {
@@ -764,6 +838,7 @@ impl Db {
         if self.is_read_only() {
             return Err(FsError::ReadOnlyFilesystem.into());
         }
+        self.wait_for_room().await;
         let _flush_guard = self.flush_barrier.read().await;
         self.check_closing()?;
 

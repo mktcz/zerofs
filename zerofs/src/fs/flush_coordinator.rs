@@ -1,4 +1,4 @@
-use crate::db::Db;
+use crate::db::{Db, exit_on_write_error};
 #[cfg(feature = "failpoints")]
 use crate::failpoints::{self as fp, fail_point};
 use crate::fs::errors::FsError;
@@ -18,6 +18,10 @@ use tokio::sync::oneshot;
 /// SlateDB's SST uploads; the manifest PUT remains blocked until this succeeds.
 type SealHook =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), FsError>> + Send>> + Send + Sync>;
+/// Makes a rotated segment, and all before it, durable.
+pub(crate) type SealPut = Pin<Box<dyn Future<Output = Result<(), FsError>> + Send>>;
+/// Rotate the open segment under the flush barrier.
+type RotateHook = Arc<dyn Fn() -> Result<SealPut, FsError> + Send + Sync>;
 type Reply = oneshot::Sender<Result<(), FsError>>;
 
 /// Move-only evidence that the shared flush coordinator completed a durability
@@ -42,6 +46,7 @@ enum Request {
 
 struct Shared {
     seal_hook: OnceLock<SealHook>,
+    rotate_hook: OnceLock<RotateHook>,
     /// Shared with the writer and compactor object-store wrappers so their
     /// manifest PUTs can be blocked until the current segment PUT completes.
     manifest_publication: OnceLock<ManifestPublication>,
@@ -107,6 +112,45 @@ async fn seal_and_flush(db: &Db, shared: &Shared) -> Result<(), FsError> {
     flush_result
 }
 
+/// Flush while commits go on: the barrier covers only `frozen`, the rotation of
+/// the open segment and the freeze of the memtable. The caller holds
+/// `flush_serial`, and `refs` if it keeps out transactions with staged frames.
+pub(crate) async fn split_flush<T>(
+    db: &Db,
+    publication: &ManifestPublication,
+    refs: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    rotate: impl FnOnce() -> Result<SealPut, FsError>,
+    frozen: impl FnOnce() -> T,
+) -> Result<T, FsError> {
+    let hold = block_manifest_puts(publication).await?;
+    let barrier = db.flush_barrier().write_owned().await;
+    let put = match rotate() {
+        Ok(put) => put,
+        Err(error) => {
+            hold.release(); // nothing is frozen yet
+            return Err(error);
+        }
+    };
+    let flush = db.begin_flush().await.map_err(|_| FsError::IoError)?;
+    let value = frozen();
+    let _limit = db.limit_commits();
+    drop(barrier);
+    drop(refs);
+    let finish = async move {
+        put.await?;
+        #[cfg(feature = "failpoints")]
+        fail_point!(fp::FLUSH_AFTER_SEAL_BEFORE_MANIFEST);
+        hold.release();
+        Ok::<(), FsError>(())
+    };
+    let (put, ()) = tokio::join!(finish, flush);
+    if let Err(error) = put {
+        // Nothing can be flushed anymore, also if this flush had no metadata.
+        exit_on_write_error(error);
+    }
+    Ok(value)
+}
+
 #[derive(Clone)]
 pub struct FlushCoordinator {
     sender: mpsc::UnboundedSender<Request>,
@@ -117,6 +161,7 @@ impl FlushCoordinator {
     pub fn new(db: Arc<Db>) -> Self {
         let shared = Arc::new(Shared {
             seal_hook: OnceLock::new(),
+            rotate_hook: OnceLock::new(),
             manifest_publication: OnceLock::new(),
             dirty_inodes: DashMap::new(),
             durable_seq: AtomicU64::new(db.durable_seq()),
@@ -145,13 +190,28 @@ impl FlushCoordinator {
                 }
 
                 // A close keeps the barrier through db.close(), leaving no gap
-                // in which a FrameLoc can commit after the final seal.
-                let barrier = db.flush_barrier().write_owned().await;
-                let result = seal_and_flush(&db, &worker_shared).await;
+                // in which a FrameLoc can commit after the final seal. Other
+                // flushes let commits go on while they upload.
+                let serial = db.flush_serial().lock_owned().await;
+                let (barrier, result) = match (
+                    worker_shared.rotate_hook.get(),
+                    worker_shared.manifest_publication.get(),
+                ) {
+                    (Some(rotate), Some(publication)) if closer.is_none() => {
+                        let rotate = || rotate();
+                        let result = split_flush(&db, publication, None, rotate, || ()).await;
+                        (None, result)
+                    }
+                    _ => {
+                        let barrier = db.flush_barrier().write_owned().await;
+                        (Some(barrier), seal_and_flush(&db, &worker_shared).await)
+                    }
+                };
 
                 // Drain requests covered by this flush before releasing the barrier.
-                // A queued close keeps the barrier through db.close().
-                while closer.is_none() {
+                // A queued close keeps the barrier through db.close(). Without it, a
+                // request may ask for a later commit, so it waits for the next cycle.
+                while barrier.is_some() && closer.is_none() {
                     match receiver.try_recv() {
                         Ok(Request::Flush(sender)) => pending_senders.push(sender),
                         Ok(Request::Close(sender)) => closer = Some(sender),
@@ -185,6 +245,7 @@ impl FlushCoordinator {
                         .fetch_add(1, Ordering::Relaxed);
                 }
                 drop(barrier);
+                drop(serial);
 
                 #[cfg(feature = "failpoints")]
                 fail_point!(fp::FLUSH_AFTER_COMPLETE);
@@ -215,6 +276,15 @@ impl FlushCoordinator {
         });
 
         Self { sender, shared }
+    }
+
+    /// Install the hook that rotates the open segment. With it, and with the
+    /// manifest state, commits go on during a flush.
+    pub(crate) fn set_rotator(&self, hook: RotateHook) {
+        assert!(
+            self.shared.rotate_hook.set(hook).is_ok(),
+            "flush coordinator rotator already installed"
+        );
     }
 
     /// Install the pre-flush seal hook. Called once at bring-up, after the data
@@ -325,6 +395,13 @@ impl FlushCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{MAX_BYTES_DURING_FLUSH, Transaction};
+    use crate::fault_store::{FaultControls, FaultStore};
+    use crate::fs::ZeroFS;
+    use crate::fs::key_codec::KeyCodec;
+    use crate::fs::store::extent::reclaim::cycle::{self, CyclePolicy, SegmentProtection};
+    use crate::fs::test_util::{FATAL_WRITE_TEST_LOCK, PanicOnFatalWrite, test_creds};
+    use crate::fs::types::{AuthContext, SetAttributes};
     use crate::manifest_publication::{ManifestPublication, ManifestPublicationStore};
     use bytes::Bytes;
     use futures::TryStreamExt;
@@ -333,9 +410,12 @@ mod tests {
     use slatedb::object_store::ObjectStore;
     use slatedb::object_store::memory::InMemory;
     use slatedb::object_store::path::Path;
+    use std::pin::pin;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
     use tokio::sync::{Notify, oneshot};
+    use tokio::task::JoinHandle;
+    use tokio_util::sync::CancellationToken;
 
     fn blocked_sealer() -> (SealHook, Arc<Notify>, Arc<Notify>, Arc<AtomicU64>) {
         let entered = Arc::new(Notify::new());
@@ -581,5 +661,238 @@ mod tests {
             .await
             .expect("SlateDB retried a disabled manifest PUT indefinitely");
         assert!(result.is_err());
+    }
+
+    /// A filesystem whose flush has uploaded everything but the segment.
+    struct Stalled {
+        fs: Arc<ZeroFS>,
+        flush: JoinHandle<Result<(), FsError>>,
+        faults: Arc<FaultControls>,
+        /// The store behind the faults.
+        backing: Arc<dyn ObjectStore>,
+    }
+
+    impl Stalled {
+        async fn new() -> Self {
+            let backing: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let (store, faults) = FaultStore::new(backing.clone());
+            let fs = Arc::new(ZeroFS::new_on(store, false).await.unwrap());
+            write_file(&fs, b"durable").await.unwrap();
+            fs.flush_coordinator.flush().await.unwrap();
+
+            faults.hold_puts(Some("segments/"));
+            write_file(&fs, b"frozen").await.unwrap();
+            let publication = fs.db.manifest_publication.get().unwrap();
+            let before = publication.waiting_manifest_writes();
+            let flush = spawn_flush(&fs);
+            in_time(publication.wait_for_manifest_write_after(before)).await;
+            Self {
+                fs,
+                flush,
+                faults,
+                backing,
+            }
+        }
+    }
+
+    /// Commits metadata until commits have to wait, and returns how often it did.
+    async fn fill(fs: &ZeroFS) -> u64 {
+        for n in 0.. {
+            if futures::poll!(pin!(fs.db.acquire_write_permit())).is_pending() {
+                return n;
+            }
+            let committed = n as usize * METADATA_BYTES;
+            assert!(committed < 2 * MAX_BYTES_DURING_FLUSH, "commits never wait");
+            in_time(commit_metadata(fs, n)).await.unwrap();
+        }
+        unreachable!()
+    }
+
+    const METADATA_BYTES: usize = 64 << 10;
+
+    fn metadata_key(n: u64) -> Bytes {
+        KeyCodec::new().inode_key(1_000_000 + n).into()
+    }
+
+    async fn commit_metadata(fs: &ZeroFS, n: u64) -> Result<(), FsError> {
+        let mut txn = Transaction::new();
+        txn.put_bytes(&metadata_key(n), vec![n as u8; METADATA_BYTES].into());
+        fs.write_coordinator.commit(txn).await
+    }
+
+    fn spawn_flush(fs: &Arc<ZeroFS>) -> JoinHandle<Result<(), FsError>> {
+        let coordinator = fs.flush_coordinator.clone();
+        tokio::spawn(async move { coordinator.flush().await })
+    }
+
+    async fn write_file(fs: &ZeroFS, name: &[u8]) -> Result<(), FsError> {
+        let creds = test_creds();
+        let (id, _) = fs
+            .create(&creds, 0, name, &SetAttributes::default())
+            .await?;
+        let data = Bytes::copy_from_slice(name);
+        fs.write(&AuthContext::from(&creds), id, 0, &data).await?;
+        Ok(())
+    }
+
+    async fn assert_file(fs: &ZeroFS, name: &[u8]) {
+        let id = fs.lookup(&test_creds(), 0, name).await.unwrap();
+        let data = fs.extent_store.read(id, 0, name.len() as u64).await;
+        assert_eq!(data.unwrap(), name);
+    }
+
+    async fn in_time<F: Future>(future: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(10), future)
+            .await
+            .expect("deadlock")
+    }
+
+    #[tokio::test]
+    async fn commits_wait_while_a_stalled_upload_holds_back_too_much() {
+        let stalled = Stalled::new().await;
+        let fs = &stalled.fs;
+        let commits = fill(&stalled.fs).await;
+        assert!(commits > 1, "commits don't go on during a flush");
+
+        // None of these can make another one wait forever.
+        let mut waiting: Vec<_> = (0..3).map(|_| spawn_flush(fs)).collect();
+        for n in 0..3 {
+            let fs = fs.clone();
+            waiting.push(tokio::spawn(async move {
+                commit_metadata(&fs, commits + n).await?;
+                fs.flush_coordinator.flush().await
+            }));
+        }
+        for name in [b"a", b"b"] {
+            let fs = fs.clone();
+            // It has staged frames, which reclaim waits for.
+            waiting.push(tokio::spawn(async move { write_file(&fs, name).await }));
+        }
+        let store = fs.extent_store.clone();
+        waiting.push(tokio::spawn(async move {
+            let policy = CyclePolicy {
+                repack_min_dead_percent: 50,
+                job_bytes: 1 << 20,
+                max_concurrent_repacks: 1,
+            };
+            let protection = || std::future::ready(Ok(SegmentProtection::Indefinite));
+            let cancel = CancellationToken::new();
+            cycle::run(&store, protection, policy, &cancel)
+                .await
+                .map(|_| ())
+        }));
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+        assert!(waiting.iter().all(|task| !task.is_finished()));
+
+        stalled.faults.hold_puts(None);
+        in_time(stalled.flush).await.unwrap().unwrap();
+        for task in waiting {
+            in_time(task).await.unwrap().unwrap();
+        }
+        in_time(fs.flush_coordinator.close()).await.unwrap();
+        let fs = ZeroFS::new_on(stalled.backing, false).await.unwrap();
+        for name in [&b"durable"[..], b"frozen", b"a", b"b"] {
+            assert_file(&fs, name).await;
+        }
+        for n in 0..commits + 3 {
+            let value = fs.db.get_bytes(&metadata_key(n)).await.unwrap().unwrap();
+            assert_eq!(value, vec![n as u8; METADATA_BYTES]);
+        }
+    }
+
+    #[tokio::test]
+    async fn commits_are_limited_while_only_a_segment_uploads() {
+        let _fatal_test_lock = FATAL_WRITE_TEST_LOCK.lock().await;
+        let _fatal_guard = PanicOnFatalWrite::new();
+        for fails in [false, true] {
+            let (store, faults) = FaultStore::new(Arc::new(InMemory::new()));
+            let fs = Arc::new(ZeroFS::new_on(store, false).await.unwrap());
+            fs.flush_coordinator.flush().await.unwrap();
+            faults.hold_puts(Some("segments/"));
+            // The frame is in the segment, but no commit refers to it yet.
+            let mut staged = Transaction::new();
+            let data = Bytes::from_static(b"staged");
+            fs.extent_store
+                .write(&mut staged, 1_000_000, 0, &data, 0)
+                .await
+                .unwrap();
+            let before = faults.put_count();
+            let flush = spawn_flush(&fs);
+            in_time(async {
+                while faults.put_count() == before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert!(fill(&fs).await > 1);
+
+            faults.partition_writes(fails);
+            faults.hold_puts(None);
+            let flushed = in_time(flush).await.unwrap();
+            if fails {
+                // The process ends, as no later flush could succeed.
+                assert_eq!(flushed, Err(FsError::ShuttingDown));
+            } else {
+                flushed.unwrap();
+                in_time(commit_metadata(&fs, 0)).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_close_waits_for_a_stalled_upload() {
+        let stalled = Stalled::new().await;
+        let commits = fill(&stalled.fs).await;
+        let late = tokio::spawn({
+            let fs = stalled.fs.clone();
+            async move { commit_metadata(&fs, commits).await }
+        });
+        let mut close = pin!(stalled.fs.flush_coordinator.close());
+        assert!(futures::poll!(close.as_mut()).is_pending());
+
+        stalled.faults.hold_puts(None);
+        in_time(stalled.flush).await.unwrap().unwrap();
+        in_time(close).await.unwrap();
+        let acknowledged = commits + u64::from(in_time(late).await.unwrap().is_ok());
+
+        let fs = ZeroFS::new_on(stalled.backing, false).await.unwrap();
+        assert_file(&fs, b"frozen").await;
+        for n in 0..acknowledged {
+            assert!(fs.db.get_bytes(&metadata_key(n)).await.unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flush_without_its_segment_is_not_published() {
+        let _fatal_test_lock = FATAL_WRITE_TEST_LOCK.lock().await;
+        let _fatal_guard = PanicOnFatalWrite::new();
+        for crash in [false, true] {
+            let stalled = Stalled::new().await;
+            let commits = fill(&stalled.fs).await;
+            if crash {
+                stalled.flush.abort();
+                drop(stalled.fs);
+            } else {
+                let fs = stalled.fs.clone();
+                let blocked = tokio::spawn(async move { commit_metadata(&fs, commits).await });
+                let fsync = spawn_flush(&stalled.fs);
+                stalled.faults.partition_writes(true);
+                stalled.faults.hold_puts(None);
+                for task in [stalled.flush, fsync, blocked] {
+                    in_time(task).await.unwrap().unwrap_err();
+                }
+            }
+
+            let fs = ZeroFS::new_on(stalled.backing, false).await.unwrap();
+            assert_file(&fs, b"durable").await;
+            let frozen = fs.lookup(&test_creds(), 0, b"frozen").await;
+            assert_eq!(frozen, Err(FsError::NotFound));
+            assert_eq!(fs.db.get_bytes(&metadata_key(0)).await.unwrap(), None);
+            write_file(&fs, b"frozen").await.unwrap();
+            in_time(fs.flush_coordinator.flush()).await.unwrap();
+            assert_file(&fs, b"frozen").await;
+        }
     }
 }

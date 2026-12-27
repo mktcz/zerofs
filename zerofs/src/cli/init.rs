@@ -1003,8 +1003,7 @@ impl ReconciledDb {
         .context("Failed to initialize filesystem")?;
 
         if let Some(manifest_publication) = manifest_publication {
-            fs.flush_coordinator
-                .set_manifest_publication(manifest_publication);
+            fs.set_manifest_publication(manifest_publication);
         }
 
         let fs = Arc::new(fs);

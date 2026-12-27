@@ -213,8 +213,7 @@ impl Storage {
         .await
         .expect("zerofs open");
         fs.extent_store.set_reclaim_clock(clock);
-        fs.flush_coordinator
-            .set_manifest_publication(manifest_publication);
+        fs.set_manifest_publication(manifest_publication);
         let fs = Arc::new(fs);
         fs.start_reclaim_drainer();
         fs

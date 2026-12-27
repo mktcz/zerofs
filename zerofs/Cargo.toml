@@ -178,3 +178,7 @@ required-features = ["failpoints"]
 [[test]]
 name = "dst"
 path = "tests/dst/mod.rs"
+
+[patch.crates-io]
+slatedb = { git = "https://github.com/mktcz/slatedb", rev = "a86669423c54767437adbd2bb8f031c8b00542c7" }
+slatedb-common = { git = "https://github.com/mktcz/slatedb", rev = "a86669423c54767437adbd2bb8f031c8b00542c7" }

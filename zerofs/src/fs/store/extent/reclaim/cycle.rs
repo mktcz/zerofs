@@ -21,6 +21,7 @@ use futures::stream::{self, FuturesUnordered, StreamExt, TryStreamExt};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use tokio::sync::{OwnedMutexGuard, OwnedRwLockWriteGuard};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info};
@@ -96,9 +97,48 @@ struct DurableCutoff {
     activity: u64,
 }
 
+/// How many flushes reclaim waits out before it stops writes during one.
+const CUTOFF_ATTEMPTS: usize = 8;
+
+/// Keeps out staged frames and other flushes. The commit worker can wait for a flush
+/// while it has staged frames, so nobody may wait for them with `flush_serial` held.
+async fn lock_cutoff(store: &ExtentStore) -> (OwnedRwLockWriteGuard<()>, OwnedMutexGuard<()>) {
+    for _ in 0..CUTOFF_ATTEMPTS {
+        let refs = store.extent_ref_barrier.clone().write_owned().await;
+        if let Ok(serial) = store.db.flush_serial().try_lock_owned() {
+            return (refs, serial);
+        }
+        // Let writes go on while the running flush uploads.
+        drop(refs);
+        drop(store.db.flush_serial().lock_owned().await);
+    }
+    let refs = store.extent_ref_barrier.clone().write_owned().await;
+    (refs, store.db.flush_serial().lock_owned().await)
+}
+
 async fn durable_reclaim_cutoff(store: &ExtentStore) -> Result<DurableCutoff, FsError> {
-    // Match the commit path's lock order.
-    let _refs = store.extent_ref_barrier.clone().write_owned().await;
+    let (refs, _serial) = lock_cutoff(store).await;
+    if let Some(publication) = store.db.manifest_publication.get() {
+        return crate::fs::flush_coordinator::split_flush(
+            &store.db,
+            publication,
+            Some(refs),
+            || store.begin_seal(),
+            || {
+                // Repacking allocates IDs independently of the open buffer, so
+                // advance the empty buffer past completed allocations.
+                let mut open = store.open.lock().unwrap();
+                debug_assert!(open.dir.is_empty());
+                open.segid = store.segments.next_segid();
+                DurableCutoff {
+                    epoch: store.segments.epoch(),
+                    counter: open.segid.counter,
+                    activity: store.reclaim_activity.generation(),
+                }
+            },
+        )
+        .await;
+    }
     let _barrier = store.db.flush_barrier().write_owned().await;
     store.seal_open().await?;
     store.db.flush().await.map_err(|_| FsError::IoError)?;
@@ -1083,6 +1123,42 @@ mod tests {
     /// Reclaim must drain that publisher before it seals and classifies the
     /// segment; otherwise an immediate horizon can delete the object and let
     /// the delayed transaction publish a dangling pointer afterward.
+    // The commit worker flushes with staged frames for the first Solo write, and when
+    // the standby needs a new base.
+    #[tokio::test]
+    async fn a_flush_with_staged_frames_does_not_wait_for_reclaim() {
+        let fs = crate::fs::ZeroFS::new_in_memory().await.unwrap();
+        let store = &fs.extent_store;
+        let staged = store.extent_ref_barrier.clone().read_owned().await;
+        let mut cutoff = Box::pin(durable_reclaim_cutoff(store));
+        assert!(futures::poll!(cutoff.as_mut()).is_pending());
+        tokio::time::timeout(Duration::from_secs(5), fs.flush_coordinator.flush())
+            .await
+            .expect("the flush waits for reclaim")
+            .unwrap();
+        drop(staged);
+        cutoff.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reclaim_lets_writes_go_on_during_another_flush() {
+        let (store, db) = make().await;
+        let first = db.flush_serial().lock_owned().await;
+        let mut cutoff = Box::pin(durable_reclaim_cutoff(&store));
+        assert!(futures::poll!(cutoff.as_mut()).is_pending());
+        assert!(store.extent_ref_barrier.try_read().is_ok());
+        // The next flush starts before reclaim has both locks.
+        let mut next = Box::pin(db.flush_serial().lock_owned());
+        assert!(futures::poll!(next.as_mut()).is_pending());
+        drop(first);
+        assert!(futures::poll!(cutoff.as_mut()).is_pending());
+        let next = next.await;
+        assert!(futures::poll!(cutoff.as_mut()).is_pending());
+        assert!(store.extent_ref_barrier.try_read().is_ok());
+        drop(next);
+        cutoff.await.unwrap();
+    }
+
     #[tokio::test]
     async fn reclaim_drains_staged_frame_publishers_before_classification() {
         let (store, db) = make().await;

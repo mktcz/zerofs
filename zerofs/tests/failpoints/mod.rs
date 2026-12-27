@@ -15,7 +15,8 @@ use zerofs::fs::store::extent::reclaim::cycle::{self, CyclePolicy, SegmentProtec
 use zerofs::fs::store::extent::reclaim::repack;
 use zerofs::fs::types::{AuthContext, SetAttributes};
 use zerofs::manifest_publication::{
-    COORDINATED_L0_SST_SIZE_BYTES, COORDINATED_MAX_UNFLUSHED_BYTES,
+    COORDINATED_L0_SST_SIZE_BYTES, COORDINATED_MAX_UNFLUSHED_BYTES, ManifestPublication,
+    ManifestPublicationStore,
 };
 use zerofs::segment::Segid;
 
@@ -90,8 +91,14 @@ impl CrashTestContext {
             l0_max_ssts_per_key: 256,
             ..Default::default()
         };
+        let publication = ManifestPublication::new();
+        let store = Arc::new(ManifestPublicationStore::new(
+            Arc::clone(&self.object_store),
+            db_path.clone(),
+            publication.clone(),
+        ));
         let slatedb = Arc::new(
-            DbBuilder::new(db_path, Arc::clone(&self.object_store))
+            DbBuilder::new(db_path, store)
                 .with_settings(settings)
                 .with_filter_policies(zerofs::fs::filter_policy::filter_policies())
                 .with_segment_extractor(Arc::new(zerofs::segment_extractor::ZeroFsSegmentExtractor))
@@ -100,7 +107,7 @@ impl CrashTestContext {
                 .unwrap(),
         );
 
-        Arc::new(
+        let fs = Arc::new(
             ZeroFS::try_new(
                 SlateDbHandle::ReadWrite(slatedb),
                 u64::MAX,
@@ -123,7 +130,9 @@ impl CrashTestContext {
             )
             .await
             .unwrap(),
-        )
+        );
+        fs.set_manifest_publication(publication);
+        fs
     }
 
     /// Simulate crash and restart by dropping and recreating ZeroFS.

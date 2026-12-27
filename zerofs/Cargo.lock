@@ -4317,8 +4317,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 [[package]]
 name = "slatedb"
 version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4c3416299ebf61cbaa9b2fb2fc574a08ead53c9abf0eeaa1f84b23d6c530d2c"
+source = "git+https://github.com/mktcz/slatedb?rev=a86669423c54767437adbd2bb8f031c8b00542c7#a86669423c54767437adbd2bb8f031c8b00542c7"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -4363,8 +4362,7 @@ dependencies = [
 [[package]]
 name = "slatedb-common"
 version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b4bc81b9976656a06649896cc62d44d45eb9b9125a8b8b5c0ffd5469915bca2"
+source = "git+https://github.com/mktcz/slatedb?rev=a86669423c54767437adbd2bb8f031c8b00542c7#a86669423c54767437adbd2bb8f031c8b00542c7"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4383,8 +4381,7 @@ dependencies = [
 [[package]]
 name = "slatedb-mirror"
 version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7c444accc750b41fa54191fa503ff284ae4921018b7168531b985e5c9fe84ea"
+source = "git+https://github.com/mktcz/slatedb?rev=a86669423c54767437adbd2bb8f031c8b00542c7#a86669423c54767437adbd2bb8f031c8b00542c7"
 dependencies = [
  "async-trait",
  "backon",
@@ -4407,8 +4404,7 @@ dependencies = [
 [[package]]
 name = "slatedb-txn-obj"
 version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "780edc205fafc7a25137979d21bcfa22ec77de511e64dc32d61a33f7c979321e"
+source = "git+https://github.com/mktcz/slatedb?rev=a86669423c54767437adbd2bb8f031c8b00542c7#a86669423c54767437adbd2bb8f031c8b00542c7"
 dependencies = [
  "async-trait",
  "bytes",
