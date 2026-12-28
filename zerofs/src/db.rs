@@ -140,6 +140,8 @@ pub struct Transaction {
     /// Pins FrameLoc publication from assignment through commit.
     extent_ref_guard: Option<ExtentRefGuard>,
     dedup_entry: Option<crate::dedup::DedupEntry>,
+    quota_charges: Vec<crate::fs::quota::Charge>,
+    removed_quota: Option<u64>,
 }
 
 /// Cloneable without re-acquiring the non-reentrant read lock.
@@ -156,6 +158,8 @@ impl Transaction {
             segcount_delete_delta: SegmentFootprintDelta::default(),
             extent_ref_guard: None,
             dedup_entry: None,
+            quota_charges: Vec::new(),
+            removed_quota: None,
         }
     }
 
@@ -242,6 +246,24 @@ impl Transaction {
         std::mem::take(&mut self.stats_deltas)
     }
 
+    /// Carry an admitted quota change, applied by the commit worker.
+    pub(crate) fn charge_quota(&mut self, charge: Option<crate::fs::quota::Charge>) {
+        self.quota_charges.extend(charge);
+    }
+
+    pub(crate) fn take_quota_charges(&mut self) -> Vec<crate::fs::quota::Charge> {
+        std::mem::take(&mut self.quota_charges)
+    }
+
+    /// Remove the quota of a directory once the transaction is applied.
+    pub(crate) fn remove_quota(&mut self, dir: u64) {
+        self.removed_quota = Some(dir);
+    }
+
+    pub(crate) fn take_removed_quota(&mut self) -> Option<u64> {
+        self.removed_quota.take()
+    }
+
     /// Record live/total byte adjustments for a segment's counter (`segcount_key`),
     /// materialized as an absolute `(live, total)` by the commit worker. A frame
     /// write credits both (`+len, +len`); an overwrite/delete debits live only
@@ -301,6 +323,10 @@ impl Transaction {
             self.stats_deltas.is_empty(),
             "stats deltas would be dropped: commit a stats-bearing transaction through the \
              WriteCoordinator"
+        );
+        assert!(
+            self.quota_charges.is_empty() && self.removed_quota.is_none(),
+            "quota changes would be dropped: commit through the WriteCoordinator"
         );
         assert!(
             self.seg_deltas.is_empty(),

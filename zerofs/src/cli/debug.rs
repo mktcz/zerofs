@@ -80,6 +80,9 @@ fn decode_payload(codec: &KeyCodec, prefix: KeyPrefix, key: &[u8]) -> Option<Str
             ParsedKey::Orphan { inode_id } => Some(format!("inode_id={}", inode_id)),
             _ => None,
         },
+        KeyPrefix::Quota | KeyPrefix::QuotaMember if key.len() == id_off + U64_SIZE => {
+            Some(format!("inode_id={}", id_u64(id_off)?))
+        }
         KeyPrefix::Stats if key.len() == id_off + U64_SIZE => {
             Some(format!("shard_id={}", id_u64(id_off)?))
         }
@@ -254,6 +257,12 @@ mod tests {
                 "timestamp=1111, inode_id=5",
             ),
             (codec.orphan_key(8), KeyPrefix::Orphan, "inode_id=8"),
+            (codec.quota_key(9), KeyPrefix::Quota, "inode_id=9"),
+            (
+                codec.quota_member_key(10),
+                KeyPrefix::QuotaMember,
+                "inode_id=10",
+            ),
             (codec.stats_shard_key(2), KeyPrefix::Stats, "shard_id=2"),
             (
                 codec.system_counter_key(),

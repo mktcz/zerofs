@@ -33,6 +33,8 @@ pub enum FsError {
     StaleHandle,
     #[error("Invalid data")]
     InvalidData,
+    #[error("Not in the same quota")]
+    CrossDevice,
     #[error("Read-only file system")]
     ReadOnlyFilesystem,
     #[error("Leader lease expired (not the current leader)")]
@@ -71,6 +73,7 @@ impl From<FsError> for nfsstat3 {
             FsError::NotSupported => nfsstat3::NFS3ERR_NOTSUPP,
             FsError::StaleHandle => nfsstat3::NFS3ERR_STALE,
             FsError::InvalidData => nfsstat3::NFS3ERR_IO,
+            FsError::CrossDevice => nfsstat3::NFS3ERR_XDEV,
             FsError::ReadOnlyFilesystem => nfsstat3::NFS3ERR_ROFS,
             FsError::LeaderLeaseExpired => nfsstat3::NFS3ERR_IO,
             FsError::LeaderRejectedBeforeApply => nfsstat3::NFS3ERR_IO,
@@ -96,6 +99,7 @@ impl From<nfsstat3> for FsError {
             nfsstat3::NFS3ERR_NAMETOOLONG => FsError::NameTooLong,
             nfsstat3::NFS3ERR_NOTSUPP => FsError::NotSupported,
             nfsstat3::NFS3ERR_STALE => FsError::StaleHandle,
+            nfsstat3::NFS3ERR_XDEV => FsError::CrossDevice,
             _ => FsError::IoError, // Default for unmapped errors
         }
     }
@@ -129,6 +133,7 @@ impl FsError {
             FsError::NotSupported => libc::ENOSYS as u32,
             FsError::StaleHandle => libc::ESTALE as u32,
             FsError::InvalidData => libc::EIO as u32,
+            FsError::CrossDevice => libc::EXDEV as u32,
             FsError::ReadOnlyFilesystem => libc::EROFS as u32,
             // A distinct signal (not EIO) so a failover-aware 9P client re-probes
             // the node set for the current leader and resends, instead of failing.

@@ -286,6 +286,10 @@ pub(super) async fn make_store(
     let directory_store = DirectoryStore::new(Arc::clone(&db), Arc::clone(&key_codec));
     let flush_coordinator = FlushCoordinator::new(Arc::clone(&db));
     let global_stats = Arc::new(FileSystemGlobalStats::new(Arc::clone(&key_codec)));
+    let quotas = Arc::new(crate::fs::quota::Quotas::new(
+        Arc::clone(&db),
+        Arc::clone(&key_codec),
+    ));
     let dedup = Arc::new(crate::dedup::DedupCache::new());
     let (write_coordinator, pending_write_coordinator) =
         WriteCoordinator::channel(inode_store.next_id());
@@ -308,6 +312,7 @@ pub(super) async fn make_store(
         flush_coordinator,
         key_codec,
         global_stats,
+        quotas,
         false,
         None,
         dedup,

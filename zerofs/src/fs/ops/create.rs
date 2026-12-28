@@ -13,6 +13,7 @@ use crate::fs::inode::{
 use crate::fs::permissions::{
     AccessMode, Credentials, check_access, new_entry_gid, strip_sgid_unless_member, validate_mode,
 };
+use crate::fs::quota;
 use crate::fs::tracing::FileOperation;
 use crate::fs::types::{
     AuthContext, FileAttributes, FileType, InodeWithId, SetAttributes, SetMode, SetTime, SetUid,
@@ -93,6 +94,7 @@ impl ZeroFS {
                 if exists {
                     return Err(FsError::Exists);
                 }
+                let charge = quota::charge(&self.quota_of_dir(dirid).await?, 0, 1)?;
 
                 let file_id = self.inode_store.allocate();
                 debug!(
@@ -133,6 +135,7 @@ impl ZeroFS {
                 });
 
                 let mut txn = self.db.new_transaction()?;
+                txn.charge_quota(charge);
                 let cookie = cookie?;
                 self.directory_store
                     .stage_cookie_increment(dirid, cookie, &mut txn);
@@ -280,6 +283,7 @@ impl ZeroFS {
                 if exists {
                     return Err(FsError::Exists);
                 }
+                let charge = quota::charge(&self.quota_of_dir(dirid).await?, 0, 1)?;
 
                 let new_dir_id = self.inode_store.allocate();
 
@@ -328,6 +332,7 @@ impl ZeroFS {
                 };
 
                 let mut txn = self.db.new_transaction()?;
+                txn.charge_quota(charge);
                 let cookie = self
                     .directory_store
                     .allocate_cookie(dirid, &mut txn)
@@ -483,6 +488,7 @@ impl ZeroFS {
                     return Err(FsError::Exists);
                 }
 
+                let charge = quota::charge(&self.quota_of_dir(dirid).await?, 0, 1)?;
                 let special_id = self.inode_store.allocate();
                 let (now_sec, now_nsec) = get_current_time();
 
@@ -532,6 +538,7 @@ impl ZeroFS {
                 };
 
                 let mut txn = self.db.new_transaction()?;
+                txn.charge_quota(charge);
                 let cookie = self
                     .directory_store
                     .allocate_cookie(dirid, &mut txn)

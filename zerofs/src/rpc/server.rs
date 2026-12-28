@@ -591,6 +591,31 @@ impl AdminService for AdminRpcServer {
         self.success_response(proto::CreateDirectoryResponse { created })
     }
 
+    async fn set_quota(
+        &self,
+        request: Request<proto::SetQuotaRequest>,
+    ) -> Result<Response<proto::SetQuotaResponse>, Status> {
+        let proto::SetQuotaRequest { path, max_bytes } = request.into_inner();
+        let creds = Credentials::from_auth_context(&root_auth());
+        let failed = |e: FsError| {
+            let message = format!("SetQuota {path:?}: {e}");
+            match e {
+                FsError::NotFound => Status::not_found(message),
+                FsError::NotDirectory | FsError::NotEmpty | FsError::InvalidArgument => {
+                    Status::failed_precondition(message)
+                }
+                _ => Status::internal(message),
+            }
+        };
+
+        let mut id: InodeId = 0;
+        for name in path_components(&path)? {
+            id = self.fs.lookup(&creds, id, name).await.map_err(failed)?;
+        }
+        self.fs.set_quota(id, max_bytes).await.map_err(failed)?;
+        self.success_response(proto::SetQuotaResponse {})
+    }
+
     async fn remove_directory(
         &self,
         request: Request<proto::RemoveDirectoryRequest>,
@@ -970,6 +995,27 @@ mod tests {
         let created = client.create_directory("/", 0o777, 0, 0).await.unwrap();
         assert!(!created);
 
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn set_quota_limits_the_directory() {
+        let (fs, client, shutdown, _dir) = setup().await;
+        client
+            .create_directory("/volumes/a", 0o770, 0, 0)
+            .await
+            .unwrap();
+        client.set_quota("/volumes/a", 1 << 20).await.unwrap();
+        client.set_quota("/volumes/a", 2 << 20).await.unwrap();
+        let creds = Credentials::from_auth_context(&root_auth());
+        let volumes = fs.lookup(&creds, 0, b"volumes").await.unwrap();
+        let id = fs.lookup(&creds, volumes, b"a").await.unwrap();
+        assert_eq!(fs.quota_usage(id).await.unwrap().unwrap().limit, 2 << 20);
+
+        let error = client.set_quota("/volumes/b", 1).await.unwrap_err();
+        assert!(error.to_string().contains("Not found"), "{error}");
+        let error = client.set_quota("/volumes", 1).await.unwrap_err();
+        assert!(error.to_string().contains("not empty"), "{error}");
         shutdown.cancel();
     }
 

@@ -9,6 +9,7 @@ use crate::dedup::DedupResult;
 use crate::fs::errors::FsError;
 use crate::fs::inode::{Inode, InodeId};
 use crate::fs::permissions::{AccessMode, Credentials, check_access};
+use crate::fs::quota;
 use crate::fs::stats;
 use crate::fs::tracing::FileOperation;
 use crate::fs::types::{AuthContext, FallocateMode, FileAttributes, InodeWithId};
@@ -124,6 +125,7 @@ impl ZeroFS {
             return Ok(post_attrs);
         }
 
+        let quota = self.quota_of(id, &inode).await?;
         match &mut inode {
             Inode::File(file) => {
                 let old_size = file.size;
@@ -145,7 +147,9 @@ impl ZeroFS {
                     }
                 }
 
+                let charge = quota::charge(&quota, stats::size_delta(old_size, new_size), 0)?;
                 let mut txn = self.db.new_transaction()?;
+                txn.charge_quota(charge);
 
                 self.extent_store
                     .write(&mut txn, id, offset, data, old_size)
@@ -444,7 +448,10 @@ impl ZeroFS {
             }
         }
 
+        let quota = self.quota_of(id, &inode).await?;
+        let charge = quota::charge(&quota, stats::size_delta(old_size, new_size), 0)?;
         let mut txn = self.db.new_transaction()?;
+        txn.charge_quota(charge);
 
         if zeroes_range && offset < old_size {
             let zero_length = end.min(old_size) - offset;

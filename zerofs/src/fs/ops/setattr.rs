@@ -11,6 +11,7 @@ use crate::fs::inode::{Inode, InodeAttrs, InodeId};
 use crate::fs::permissions::{
     AccessMode, Credentials, can_set_times, check_access, check_ownership, validate_mode,
 };
+use crate::fs::quota;
 use crate::fs::stats;
 use crate::fs::tracing::FileOperation;
 use crate::fs::types::{
@@ -221,6 +222,10 @@ impl ZeroFS {
             check_access(&inode, creds, AccessMode::Write)?;
         }
 
+        let quota = match setattr.size {
+            SetSize::Set(_) => self.quota_of(id, &inode).await?,
+            SetSize::NoChange => None,
+        };
         match &mut inode {
             Inode::File(file) => {
                 let size_change = if let SetSize::Set(new_size) = setattr.size {
@@ -328,7 +333,9 @@ impl ZeroFS {
                 // mode/owner/timestamp fields.
                 if let Some((old_size, new_size)) = size_change {
                     let parent_name_for_update = file.parent.zip(file.name.clone());
+                    let charge = quota::charge(&quota, stats::size_delta(old_size, new_size), 0)?;
                     let mut txn = self.db.new_transaction()?;
+                    txn.charge_quota(charge);
 
                     self.extent_store
                         .truncate(&mut txn, id, old_size, new_size)

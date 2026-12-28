@@ -9,6 +9,7 @@ use crate::dedup::DedupResult;
 use crate::fs::errors::FsError;
 use crate::fs::inode::{Inode, InodeAttrs, InodeId, SymlinkInode};
 use crate::fs::permissions::{AccessMode, Credentials, check_access, new_entry_gid};
+use crate::fs::quota;
 use crate::fs::store::inode::MAX_HARDLINKS_PER_INODE;
 use crate::fs::tracing::FileOperation;
 use crate::fs::types::{AuthContext, FileAttributes, InodeWithId, SetAttributes, SetMode, SetUid};
@@ -80,6 +81,8 @@ impl ZeroFS {
             return Err(FsError::Exists);
         }
 
+        let charge = quota::charge(&self.quota_of_dir(dirid).await?, target.len() as i64, 1)?;
+
         let new_id = self.inode_store.allocate();
 
         let mode = match &attr.mode {
@@ -112,6 +115,7 @@ impl ZeroFS {
         });
 
         let mut txn = self.db.new_transaction()?;
+        txn.charge_quota(charge);
         let cookie = self
             .directory_store
             .allocate_cookie(dirid, &mut txn)
@@ -260,11 +264,20 @@ impl ZeroFS {
             return Err(FsError::Exists);
         }
 
+        let quota = self.quota_of_dir(linkdirid).await?;
+        if !quota::same(&quota, &self.quota_of(fileid, &file_inode).await?) {
+            return Err(FsError::CrossDevice);
+        }
+        // An inode that is open without a name still counts.
+        let entries = (file_inode.nlink() > 0) as i64;
+        let charge = quota::charge(&quota, 0, entries)?;
+
         let original_parent_name = file_inode
             .parent()
             .zip(file_inode.name().map(|n| n.to_vec()));
 
         let mut txn = self.db.new_transaction()?;
+        txn.charge_quota(charge);
         let cookie = self
             .directory_store
             .allocate_cookie(linkdirid, &mut txn)
@@ -362,6 +375,9 @@ impl ZeroFS {
 
         if resurrected {
             self.orphan_store.remove(&mut txn, fileid);
+            self.quotas.remove_member(&mut txn, fileid);
+        } else {
+            self.quotas.add_member(&mut txn, fileid, &quota);
         }
 
         self.inode_store.save(&mut txn, fileid, &file_inode)?;

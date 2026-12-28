@@ -719,6 +719,23 @@ impl DedupCache {
         self.replay_inode_protected_until(inode_id).is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn protect_for_test(&self, inode_id: InodeId) {
+        let until = Instant::now() + OP_ID_RETENTION;
+        self.inner
+            .lock()
+            .unwrap()
+            .protected_inodes
+            .insert(inode_id, InodeProtection { until, refs: 1 });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unprotect_for_test(&self, inode_id: InodeId) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.protected_inodes.remove(&inode_id);
+        inner.reclaim_on_unprotect.remove(&inode_id);
+    }
+
     /// Schedule reclaim when the inode's final replay protection expires.
     /// Returns whether protection currently exists.
     pub(crate) fn reclaim_when_unprotected(&self, inode_id: InodeId) -> bool {

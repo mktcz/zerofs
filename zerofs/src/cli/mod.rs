@@ -77,6 +77,18 @@ pub enum Commands {
         #[arg(short, long)]
         config: PathBuf,
     },
+    /// Limit how much a directory may hold
+    ///
+    /// The directory must be empty, unless it has a limit already. Writes that
+    /// would exceed the limit fail with "no space left on device".
+    SetQuota {
+        #[arg(short, long)]
+        config: PathBuf,
+        /// Directory, as a path from the filesystem root
+        path: String,
+        /// Limit in bytes
+        max_bytes: u64,
+    },
     /// Monitor filesystem activity in real-time
     Monitor {
         #[arg(short, long)]

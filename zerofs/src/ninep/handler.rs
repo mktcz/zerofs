@@ -1282,7 +1282,10 @@ impl NinePHandler {
         let qid = {
             let _guard = self.filesystem.lock_manager.acquire(inode_id).await;
             let inode = self.filesystem.inode_store.get(inode_id).await?;
-            if replay_reopen && inode.nlink() == 0 {
+            // Kept for a replay only, unless it is open.
+            if inode.nlink() == 0
+                && (replay_reopen || self.filesystem.open_handle_count(inode_id) == 0)
+            {
                 return Err(FsError::StaleHandle.into());
             }
             check_open_access(&inode, &creds, tl.flags)
@@ -1336,7 +1339,10 @@ impl NinePHandler {
         let qid = {
             let _guard = self.filesystem.lock_manager.acquire(src_fid.inode_id).await;
             let inode = self.filesystem.inode_store.get(src_fid.inode_id).await?;
-            if replay_reopen && inode.nlink() == 0 {
+            // Kept for a replay only, unless it is open.
+            if inode.nlink() == 0
+                && (replay_reopen || self.filesystem.open_handle_count(src_fid.inode_id) == 0)
+            {
                 return Err(FsError::StaleHandle.into());
             }
             check_open_access(&inode, &src_fid.creds, tl.flags)
@@ -1594,6 +1600,19 @@ impl NinePHandler {
             .await?)
     }
 
+    /// Whether a created file can still be opened. The caller holds its lock.
+    async fn check_created(&self, id: InodeId) -> P9Result<()> {
+        match self.filesystem.inode_store.get(id).await {
+            // Kept for a replay only, unless it is open.
+            Ok(inode) if inode.nlink() == 0 && self.filesystem.open_handle_count(id) == 0 => {
+                Err(FsError::StaleHandle.into())
+            }
+            Ok(_) => Ok(()),
+            Err(FsError::NotFound) => Err(FsError::StaleHandle.into()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     async fn lcreate(&self, tc: Tlcreate, op_id: crate::dedup::OpId) -> P9Result<Message> {
         let parent_fid = self.get_fid(tc.fid)?;
 
@@ -1610,11 +1629,7 @@ impl NinePHandler {
         // The child lock orders fid publication against unlink.
         {
             let _guard = self.filesystem.lock_manager.acquire(child_id).await;
-            match self.filesystem.inode_store.get(child_id).await {
-                Ok(_) => {}
-                Err(FsError::NotFound) => return Err(FsError::StaleHandle.into()),
-                Err(error) => return Err(error.into()),
-            }
+            self.check_created(child_id).await?;
             let mut state = self.connected_session()?;
             let slot = state.fids.get_mut(&tc.fid).ok_or(P9Error::BadFid)?;
             // Serialize racing creates under the session lock.
@@ -1659,11 +1674,7 @@ impl NinePHandler {
         // The child lock orders fid publication against unlink.
         {
             let _guard = self.filesystem.lock_manager.acquire(child_id).await;
-            match self.filesystem.inode_store.get(child_id).await {
-                Ok(_) => {}
-                Err(FsError::NotFound) => return Err(FsError::StaleHandle.into()),
-                Err(error) => return Err(error.into()),
-            }
+            self.check_created(child_id).await?;
             let mut state = self.connected_session()?;
             let new_fid = Fid {
                 path,
@@ -2227,37 +2238,47 @@ impl NinePHandler {
     }
 
     async fn statfs(&self, ts: Tstatfs) -> P9Result<Message> {
-        if !self.session_state().fids.contains_key(&ts.fid) {
-            return Err(P9Error::BadFid);
-        }
-
-        let (used_bytes, used_inodes) = self.filesystem.global_stats.get_totals();
+        let inode_id = self.get_fid(ts.fid)?.inode_id;
 
         const BLOCK_SIZE: u32 = 4096; // 4KB blocks
 
-        let total_bytes = self.filesystem.max_bytes;
+        let mut statfs = Rstatfs {
+            r#type: 0x5a45524f,
+            bsize: BLOCK_SIZE,
+            blocks: 0,
+            bfree: 0,
+            bavail: 0,
+            files: 0,
+            ffree: 0,
+            fsid: 0,
+            namelen: P9_MAX_NAME_LEN,
+        };
 
-        let total_blocks = total_bytes.div_ceil(BLOCK_SIZE as u64);
-        let used_blocks = used_bytes.div_ceil(BLOCK_SIZE as u64);
-        let free_blocks = total_blocks.saturating_sub(used_blocks);
+        // A directory with a quota looks like a filesystem of that size.
+        if let Some(usage) = self.filesystem.quota_usage(inode_id).await? {
+            let free = usage.limit.saturating_sub(usage.space());
+            statfs.blocks = usage.limit / BLOCK_SIZE as u64;
+            statfs.bfree = free / BLOCK_SIZE as u64;
+            let (used, _) = self.filesystem.global_stats.get_totals();
+            let left = self.filesystem.max_bytes.saturating_sub(used);
+            statfs.bavail = free.min(left) / BLOCK_SIZE as u64;
+            statfs.ffree = free / crate::fs::quota::ENTRY_BYTES;
+            statfs.files = usage.entries + statfs.ffree;
+            return Ok(Message::Rstatfs(statfs));
+        }
+
+        let (used_bytes, used_inodes) = self.filesystem.global_stats.get_totals();
+        statfs.blocks = self.filesystem.max_bytes.div_ceil(BLOCK_SIZE as u64);
+        statfs.bfree = statfs
+            .blocks
+            .saturating_sub(used_bytes.div_ceil(BLOCK_SIZE as u64));
+        statfs.bavail = statfs.bfree;
 
         // Fixed, signed-safe inode capacity. A u64::MAX-based count renders as a
         // negative value under GNU `stat`/`df` (signed %d) and breaks their inode
         // accounting; `available` = capacity - in-use.
-        let total_inodes = crate::fs::TOTAL_INODES;
-        let available_inodes = total_inodes.saturating_sub(used_inodes);
-
-        let statfs = Rstatfs {
-            r#type: 0x5a45524f,
-            bsize: BLOCK_SIZE,
-            blocks: total_blocks,
-            bfree: free_blocks,
-            bavail: free_blocks,
-            files: total_inodes,
-            ffree: available_inodes,
-            fsid: 0,
-            namelen: P9_MAX_NAME_LEN,
-        };
+        statfs.files = crate::fs::TOTAL_INODES;
+        statfs.ffree = statfs.files.saturating_sub(used_inodes);
 
         Ok(Message::Rstatfs(statfs))
     }
@@ -4678,6 +4699,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn statfs_shows_the_quota_of_the_fid() {
+        let mut fs = ZeroFS::new_in_memory().await.unwrap();
+        fs.max_bytes = 10 * 4096;
+        let fs = Arc::new(fs);
+        let attr = SetAttributes::default();
+        let creds = Credentials::from_auth_context(
+            &(&crate::test_helpers::test_helpers_mod::test_auth()).into(),
+        );
+        let (volume, _) = fs.mkdir(&creds, 0, b"v", &attr).await.unwrap();
+        fs.set_quota(volume, 1 << 20).await.unwrap();
+        fs.create(&creds, volume, b"f", &attr).await.unwrap();
+        let handler = NinePHandler::new(fs.clone(), Arc::new(FileLockManager::new()));
+        start_plain_session(&handler).await;
+        let walk = Message::Twalk(Twalk {
+            fid: 1,
+            newfid: 2,
+            nwname: 2,
+            wnames: vec![P9String::new(b"v".to_vec()), P9String::new(b"f".to_vec())],
+        });
+        handler.handle_message(2, walk).await;
+
+        let resp = handler
+            .handle_message(3, Message::Tstatfs(Tstatfs { fid: 2 }))
+            .await;
+        let Message::Rstatfs(statfs) = resp.body else {
+            panic!("expected Rstatfs, got {:?}", resp.body);
+        };
+        assert_eq!((statfs.blocks, statfs.bfree), (256, 255));
+        assert_eq!(statfs.bavail, 10); // what the whole store has left
+        assert_eq!((statfs.files, statfs.ffree), (2048, 2047));
+
+        // The size is the limit even if more than that is in use.
+        for name in 0..16 {
+            let name = format!("{name}");
+            fs.create(&creds, volume, name.as_bytes(), &attr)
+                .await
+                .unwrap();
+        }
+        fs.set_quota(volume, 4096).await.unwrap();
+        let resp = handler
+            .handle_message(4, Message::Tstatfs(Tstatfs { fid: 2 }))
+            .await;
+        let Message::Rstatfs(statfs) = resp.body else {
+            panic!("expected Rstatfs, got {:?}", resp.body);
+        };
+        assert_eq!((statfs.blocks, statfs.bfree, statfs.bavail), (1, 0, 0));
+    }
+
+    #[tokio::test]
     async fn test_statfs() {
         let fs = Arc::new(ZeroFS::new_in_memory().await.unwrap());
         let lock_manager = Arc::new(FileLockManager::new());
@@ -5817,6 +5887,63 @@ mod tests {
 
             drop(existing_open);
             assert_eq!(fs.open_handle_count(file_id), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replayed_create_does_not_open_a_file_that_is_gone() {
+        let fs = Arc::new(ZeroFS::new_in_memory().await.unwrap());
+        let creds = test_creds();
+        for attr in [false, true] {
+            let create = || {
+                let name = P9String::new(b"f".to_vec());
+                let (flags, mode, gid) = (O_RDWR as u32, 0o644, 1000);
+                if attr {
+                    Message::Tlcreateattr(Tlcreateattr {
+                        dfid: 1,
+                        newfid: 2,
+                        name,
+                        flags,
+                        mode,
+                        gid,
+                    })
+                } else {
+                    Message::Tlcreate(Tlcreate {
+                        fid: 1,
+                        name,
+                        flags,
+                        mode,
+                        gid,
+                    })
+                }
+            };
+            let op_id = [1 + u8::from(attr); 16];
+            for replay in [false, true] {
+                let handler = zerofs_handler(&fs).await;
+                assert!(matches!(
+                    rebind(&handler, 1, 1, 0, 0, 0).await,
+                    Message::Rrebind(_)
+                ));
+                let reply = handler.handle_message_with_op_id(2, op_id, create()).await;
+                if replay {
+                    assert!(
+                        matches!(
+                            reply.body,
+                            Message::Rlerror(Rlerror { ecode }) if ecode == libc::ESTALE as u32
+                        ),
+                        "{reply:?}"
+                    );
+                    continue;
+                }
+                assert!(!matches!(reply.body, Message::Rlerror(_)), "{reply:?}");
+                let file = handler.get_fid(1 + u32::from(attr)).unwrap().inode_id;
+                drop(handler);
+                assert_eq!(fs.open_handle_count(file), 0);
+                fs.remove(&AuthContext::from(&creds), 0, b"f")
+                    .await
+                    .unwrap();
+                assert_eq!(fs.inode_store.get(file).await.unwrap().nlink(), 0);
+            }
         }
     }
 

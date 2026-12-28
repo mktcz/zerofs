@@ -9,6 +9,7 @@ use crate::fs::inode::{DirectoryInode, Inode, InodeId};
 use crate::fs::key_codec::KeyCodec;
 use crate::fs::lock_manager::KeyedLockManager;
 use crate::fs::metrics::FileSystemStats;
+use crate::fs::quota::Quotas;
 use crate::fs::stats::{FileSystemGlobalStats, StatsShardData};
 use crate::fs::store::{DirectoryStore, ExtentStore, InodeStore, OrphanStore, TombstoneStore};
 use crate::fs::tracing::AccessTracer;
@@ -154,6 +155,9 @@ impl ZeroFS {
             }
         }
 
+        let quotas = Arc::new(Quotas::new(db.clone(), key_codec.clone()));
+        quotas.load().await?;
+
         let flush_coordinator = FlushCoordinator::new(db.clone());
         let stats = Arc::new(FileSystemStats::new());
         let directory_store = DirectoryStore::new(db.clone(), key_codec.clone());
@@ -213,6 +217,7 @@ impl ZeroFS {
             flush_coordinator.clone(),
             key_codec.clone(),
             global_stats.clone(),
+            quotas.clone(),
             sync_writes,
             replicator,
             dedup.clone(),
@@ -238,6 +243,7 @@ impl ZeroFS {
             lock_manager,
             stats,
             global_stats,
+            quotas,
             flush_coordinator,
             write_coordinator,
             ignore_fsync,

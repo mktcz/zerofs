@@ -24,6 +24,8 @@ service AdminService {
     rpc CreateDirectory(CreateDirectoryRequest) returns (CreateDirectoryResponse);
 
     rpc RemoveDirectory(RemoveDirectoryRequest) returns (RemoveDirectoryResponse);
+
+    rpc SetQuota(SetQuotaRequest) returns (SetQuotaResponse);
 }
 
 message CreateDirectoryRequest {
@@ -46,6 +48,16 @@ message RemoveDirectoryRequest {
 }
 
 message RemoveDirectoryResponse {}
+
+message SetQuotaRequest {
+    // Path of a directory from the filesystem root. It must be empty, unless it
+    // has a quota already.
+    string path = 1;
+    // What the directory may hold. A value below what is in use stops growth only.
+    uint64 max_bytes = 2;
+}
+
+message SetQuotaResponse {}
 
 message FlushRequest {}
 

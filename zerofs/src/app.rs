@@ -84,6 +84,14 @@ pub(crate) async fn run() -> Result<()> {
         crate::cli::Commands::Flush { config } => {
             crate::cli::flush::flush(&config).await?;
         }
+        crate::cli::Commands::SetQuota {
+            config,
+            path,
+            max_bytes,
+        } => {
+            let client = crate::cli::connect_rpc_client(&config).await?;
+            client.set_quota(&path, max_bytes).await?;
+        }
         crate::cli::Commands::Monitor { config, interval } => {
             crate::cli::monitor::run_monitor(config, interval).await?;
         }

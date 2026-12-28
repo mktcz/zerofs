@@ -30,6 +30,8 @@ use bytes::Bytes;
 //   0x07 TOMBSTONE     deferred-deletion entries, scanned only by tombstone cleanup
 //   0x08 ORPHAN        open-unlinked inodes pending reclaim, drained at startup
 //   0x09 SEGCOUNT      per-segment (live, total) byte counters, segid-keyed; drives segment reclamation
+//   0x0A QUOTA         per-directory limits and usage, loaded at startup
+//   0x0B QUOTA_MEMBER  quota of inodes that have no parent to tell it
 //   0xFE EXTENT        bulk file data — the only kind in the extent segment
 
 const PREFIX_INODE: u8 = 0x01;
@@ -41,6 +43,8 @@ const PREFIX_SYSTEM: u8 = 0x06;
 const PREFIX_TOMBSTONE: u8 = 0x07;
 const PREFIX_ORPHAN: u8 = 0x08;
 const PREFIX_SEGCOUNT: u8 = 0x09;
+const PREFIX_QUOTA: u8 = 0x0A;
+const PREFIX_QUOTA_MEMBER: u8 = 0x0B;
 const PREFIX_EXTENT: u8 = 0xFE;
 
 const SYSTEM_COUNTER_KEY: &[u8; 6] = b"meta\x06\x01";
@@ -115,6 +119,8 @@ pub enum KeyPrefix {
     System,
     DirCookie,
     SegCount,
+    Quota,
+    QuotaMember,
 }
 
 impl TryFrom<u8> for KeyPrefix {
@@ -132,6 +138,8 @@ impl TryFrom<u8> for KeyPrefix {
             PREFIX_SYSTEM => Ok(Self::System),
             PREFIX_DIR_COOKIE => Ok(Self::DirCookie),
             PREFIX_SEGCOUNT => Ok(Self::SegCount),
+            PREFIX_QUOTA => Ok(Self::Quota),
+            PREFIX_QUOTA_MEMBER => Ok(Self::QuotaMember),
             _ => Err(()),
         }
     }
@@ -150,6 +158,8 @@ impl From<KeyPrefix> for u8 {
             KeyPrefix::System => PREFIX_SYSTEM,
             KeyPrefix::DirCookie => PREFIX_DIR_COOKIE,
             KeyPrefix::SegCount => PREFIX_SEGCOUNT,
+            KeyPrefix::Quota => PREFIX_QUOTA,
+            KeyPrefix::QuotaMember => PREFIX_QUOTA_MEMBER,
         }
     }
 }
@@ -167,6 +177,8 @@ impl KeyPrefix {
             Self::System => "SYSTEM",
             Self::DirCookie => "DIR_COOKIE",
             Self::SegCount => "SEGCOUNT",
+            Self::Quota => "QUOTA",
+            Self::QuotaMember => "QUOTA_MEMBER",
         }
     }
 
@@ -183,6 +195,8 @@ pub enum ParsedKey {
     DirScan { cookie: u64 },
     Tombstone { inode_id: InodeId },
     Orphan { inode_id: InodeId },
+    Quota { inode_id: InodeId },
+    QuotaMember { inode_id: InodeId },
     Unknown,
 }
 
@@ -382,6 +396,23 @@ impl KeyCodec {
         Bytes::from(key)
     }
 
+    /// Key for the quota of the directory `inode_id`.
+    pub fn quota_key(&self, inode_id: InodeId) -> Bytes {
+        self.inode_id_key(KeyPrefix::Quota, inode_id)
+    }
+
+    /// Key for the quota that the inode is in, stored only while it has no parent.
+    pub fn quota_member_key(&self, inode_id: InodeId) -> Bytes {
+        self.inode_id_key(KeyPrefix::QuotaMember, inode_id)
+    }
+
+    fn inode_id_key(&self, prefix: KeyPrefix, inode_id: InodeId) -> Bytes {
+        let mut key = Vec::with_capacity(self.id_offset(prefix) + U64_SIZE);
+        self.push_prefix(&mut key, prefix);
+        key.extend_from_slice(&inode_id.to_be_bytes());
+        Bytes::from(key)
+    }
+
     pub fn stats_shard_key(&self, shard_id: usize) -> Bytes {
         let mut key = Vec::with_capacity(self.id_offset(KeyPrefix::Stats) + U64_SIZE);
         self.push_prefix(&mut key, KeyPrefix::Stats);
@@ -561,6 +592,17 @@ impl KeyCodec {
                     }
                 } else {
                     ParsedKey::Unknown
+                }
+            }
+            KeyPrefix::Quota | KeyPrefix::QuotaMember => {
+                let Ok(id_bytes) = key[id_off..].try_into() else {
+                    return ParsedKey::Unknown;
+                };
+                let inode_id = u64::from_be_bytes(id_bytes);
+                if kind == KeyPrefix::Quota {
+                    ParsedKey::Quota { inode_id }
+                } else {
+                    ParsedKey::QuotaMember { inode_id }
                 }
             }
             _ => ParsedKey::Unknown,

@@ -11,6 +11,7 @@ use crate::fs::inode::InodeId;
 use crate::fs::key_codec::KeyCodec;
 use crate::fs::lock_manager::{KeyedLockGuard, MultiLockGuard};
 use crate::fs::metrics::SegmentFootprintDelta;
+use crate::fs::quota::Quotas;
 use crate::fs::stats::FileSystemGlobalStats;
 use crate::fs::store::{DirectoryStore, ExtentStore, InodeStore};
 use crate::replication::ShipOutcome;
@@ -120,6 +121,7 @@ struct WorkerContext {
     flush_coordinator: FlushCoordinator,
     key_codec: Arc<KeyCodec>,
     global_stats: Arc<FileSystemGlobalStats>,
+    quotas: Arc<Quotas>,
     sync_writes: bool,
     /// Replication sequencer for commit-then-apply.
     replicator: Option<crate::replication::Replicator>,
@@ -187,6 +189,7 @@ impl PendingWriteCoordinator {
         flush_coordinator: FlushCoordinator,
         key_codec: Arc<KeyCodec>,
         global_stats: Arc<FileSystemGlobalStats>,
+        quotas: Arc<Quotas>,
         sync_writes: bool,
         replicator: Option<crate::replication::Replicator>,
         dedup: Arc<crate::dedup::DedupCache>,
@@ -200,6 +203,7 @@ impl PendingWriteCoordinator {
             flush_coordinator,
             key_codec,
             global_stats,
+            quotas,
             sync_writes,
             replicator,
             dedup,
@@ -376,6 +380,9 @@ async fn worker_loop(
         let mut inode_cache_invalidations: HashSet<u64> = HashSet::new();
         let mut directory_entry_cache_invalidations: HashSet<(u64, bytes::Bytes)> = HashSet::new();
         let mut shard_deltas: HashMap<usize, (i64, i64)> = HashMap::new();
+        // Held against the limits until the merged write resolves.
+        let mut quota_charges = Vec::new();
+        let mut removed_quotas = Vec::new();
         let mut seg_map: BTreeMap<bytes::Bytes, (i64, i64)> = BTreeMap::new();
         let mut segcount_delete_delta = SegmentFootprintDelta::default();
         let mut batch_dedup_entries: Vec<crate::dedup::DedupEntry> = Vec::new();
@@ -403,6 +410,8 @@ async fn worker_loop(
                 entry.0 = entry.0.saturating_add(delta.bytes);
                 entry.1 = entry.1.saturating_add(delta.inodes);
             }
+            quota_charges.append(&mut txn.take_quota_charges());
+            removed_quotas.extend(txn.take_removed_quota());
             // `apply_to` consumes operations but not segment deltas.
             for (key, (dl, dt)) in txn.take_seg_deltas() {
                 let e = seg_map.entry(key).or_default();
@@ -453,6 +462,18 @@ async fn worker_loop(
                 ));
             }
             merged.put_bytes(shard.key.clone(), shard.value.clone());
+            any_ops = true;
+        }
+
+        let staged_quotas = ctx.quotas.stage(&quota_charges, &removed_quotas);
+        for quota in &staged_quotas {
+            if replicating {
+                repl_ops.push(crate::replication::ReplOp::Put(
+                    quota.key.clone(),
+                    quota.value.clone(),
+                ));
+            }
+            merged.put_bytes(quota.key.clone(), quota.value.clone());
             any_ops = true;
         }
 
@@ -645,6 +666,12 @@ async fn worker_loop(
             for shard in &staged {
                 ctx.global_stats.publish(shard);
             }
+            for quota in &staged_quotas {
+                ctx.quotas.publish(quota);
+            }
+            for dir in removed_quotas {
+                ctx.quotas.remove(dir);
+            }
             ctx.extent_store
                 .segment_reclaim_stats()
                 .apply_footprint_delta(footprint_delta);
@@ -654,6 +681,7 @@ async fn worker_loop(
         }
 
         drop(extent_ref_guards);
+        drop(quota_charges);
 
         // `sync_writes` returns success only after the batch is durable.
         if ctx.sync_writes && result.is_ok() && any_ops {
@@ -1289,6 +1317,7 @@ mod tests {
             fs.flush_coordinator.clone(),
             Arc::new(KeyCodec::new()),
             fs.global_stats.clone(),
+            fs.quotas.clone(),
             false,
             Some(replicator),
             fs.dedup.clone(),

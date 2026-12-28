@@ -6,8 +6,9 @@ use crate::failpoints as fp;
 use fp::fail_point;
 
 use crate::fs::errors::FsError;
-use crate::fs::inode::{Inode, InodeId};
+use crate::fs::inode::{Inode, InodeAttrs, InodeId};
 use crate::fs::lock_manager::KeyedLockGuard;
+use crate::fs::quota;
 use crate::fs::stats;
 use crate::fs::write_coordinator::LockedMutation;
 use crate::fs::{EXTENT_SIZE, SMALL_FILE_TOMBSTONE_THRESHOLD, ZeroFS};
@@ -197,6 +198,9 @@ impl ZeroFS {
             return;
         }
         if self.dedup.reclaim_when_unprotected(id) {
+            if let Err(e) = self.release_quota(id, inode_guard).await {
+                error!("Releasing the quota of inode {} failed: {:?}", id, e);
+            }
             return;
         }
 
@@ -216,9 +220,19 @@ impl ZeroFS {
         id: InodeId,
         inode_guard: KeyedLockGuard<InodeId>,
     ) -> Result<(), FsError> {
-        match self.inode_store.get(id).await {
+        let inode = self.inode_store.get(id).await;
+        // The space is free once the inode is gone.
+        let charge = match &inode {
+            Ok(inode) if inode.nlink() == 0 => {
+                let quota = self.quota_of(id, inode).await?;
+                quota::charge(&quota, stats::size_delta(inode.size(), 0), -1)?
+            }
+            _ => None,
+        };
+        match inode {
             Ok(Inode::File(file)) if file.nlink == 0 => {
                 let mut txn = self.db.new_transaction()?;
+                txn.charge_quota(charge);
                 let total_extents = file.size.div_ceil(EXTENT_SIZE as u64);
                 if total_extents as usize <= SMALL_FILE_TOMBSTONE_THRESHOLD {
                     self.extent_store
@@ -237,6 +251,7 @@ impl ZeroFS {
 
                 txn.add_stats_delta(id, stats::size_delta(file.size, 0), -1);
                 self.orphan_store.remove(&mut txn, id);
+                self.quotas.remove_member(&mut txn, id);
                 let mutation = LockedMutation::new(txn, inode_guard);
                 self.write_coordinator.commit_locked(mutation).await?;
                 self.stats.files_deleted.fetch_add(1, Ordering::Relaxed);
@@ -245,6 +260,7 @@ impl ZeroFS {
             Ok(Inode::Symlink(s)) if s.nlink == 0 => {
                 // Dataless orphan
                 let mut txn = self.db.new_transaction()?;
+                txn.charge_quota(charge);
                 self.inode_store.delete(&mut txn, id);
 
                 #[cfg(feature = "failpoints")]
@@ -252,6 +268,7 @@ impl ZeroFS {
 
                 txn.add_stats_delta(id, stats::size_delta(0, 0), -1);
                 self.orphan_store.remove(&mut txn, id);
+                self.quotas.remove_member(&mut txn, id);
                 let mutation = LockedMutation::new(txn, inode_guard);
                 self.write_coordinator.commit_locked(mutation).await?;
                 self.stats.links_deleted.fetch_add(1, Ordering::Relaxed);
@@ -268,6 +285,7 @@ impl ZeroFS {
                     return Ok(());
                 }
                 let mut txn = self.db.new_transaction()?;
+                txn.charge_quota(charge);
                 self.inode_store.delete(&mut txn, id);
                 self.directory_store.delete_directory(&mut txn, id);
 
@@ -276,6 +294,7 @@ impl ZeroFS {
 
                 txn.add_stats_delta(id, stats::size_delta(0, 0), -1);
                 self.orphan_store.remove(&mut txn, id);
+                self.quotas.remove_member(&mut txn, id);
                 let mutation = LockedMutation::new(txn, inode_guard);
                 self.write_coordinator.commit_locked(mutation).await?;
                 self.stats
@@ -291,6 +310,7 @@ impl ZeroFS {
             {
                 // Dataless orphan
                 let mut txn = self.db.new_transaction()?;
+                txn.charge_quota(charge);
                 self.inode_store.delete(&mut txn, id);
 
                 #[cfg(feature = "failpoints")]
@@ -298,6 +318,7 @@ impl ZeroFS {
 
                 txn.add_stats_delta(id, stats::size_delta(0, 0), -1);
                 self.orphan_store.remove(&mut txn, id);
+                self.quotas.remove_member(&mut txn, id);
                 let mutation = LockedMutation::new(txn, inode_guard);
                 self.write_coordinator.commit_locked(mutation).await?;
                 Ok(())

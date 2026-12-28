@@ -9,6 +9,7 @@ use crate::dedup::DedupResult;
 use crate::fs::errors::FsError;
 use crate::fs::inode::{Inode, InodeAttrs, InodeId};
 use crate::fs::permissions::{AccessMode, Credentials, check_access, check_sticky_bit_delete};
+use crate::fs::quota;
 use crate::fs::stats;
 use crate::fs::tracing::FileOperation;
 use crate::fs::types::AuthContext;
@@ -296,6 +297,11 @@ impl ZeroFS {
             .as_ref()
             .is_some_and(|(target_id, _)| self.should_defer_unlinked_inode(*target_id));
 
+        let quota = self.quota_of_dir(to_dirid).await?;
+        if from_dirid != to_dirid && !quota::same(&quota, &self.quota_of_dir(from_dirid).await?) {
+            return Err(FsError::CrossDevice);
+        }
+
         let mut txn = self.db.new_transaction()?;
         txn.set_dedup_result(op_id, DedupResult::Rename);
 
@@ -303,6 +309,8 @@ impl ZeroFS {
         let mut deferred_target_id = None;
         if let Some((target_id, existing_inode)) = target {
             target_was_directory = matches!(existing_inode, Inode::Directory(_));
+            let target_had_parent = quota::parent_of(&existing_inode).is_some();
+            let target_size = existing_inode.size();
 
             let (original_nlink, original_file_size, should_always_remove_stats) =
                 match &existing_inode {
@@ -320,6 +328,7 @@ impl ZeroFS {
             // Declared before the macro so the macro body (which sets it) can
             // resolve it under macro_rules hygiene.
             let mut target_deferred = false;
+            let mut unlinked_file = None;
 
             macro_rules! handle_special_file {
                 ($special:expr, $inode_variant:ident) => {
@@ -378,6 +387,7 @@ impl ZeroFS {
                         // entry. Mirror the hardlink (nlink>1) representation.
                         file.parent = None;
                         file.name = None;
+                        unlinked_file = Some(file.clone());
                         self.inode_store
                             .save(&mut txn, target_id, &Inode::File(file))?;
                         self.orphan_store.add(&mut txn, target_id);
@@ -471,9 +481,27 @@ impl ZeroFS {
                 );
             }
 
+            let target_gone = !target_deferred && original_nlink <= 1;
             if target_deferred {
                 deferred_target_id = Some(target_id);
+                if self.open_handle_count(target_id) > 0 {
+                    self.quotas.add_member(&mut txn, target_id, &quota);
+                } else {
+                    self.release(&mut txn, target_id, &quota, target_size, unlinked_file)
+                        .await?;
+                }
+            } else {
+                let bytes = if target_gone {
+                    stats::size_delta(target_size, 0)
+                } else {
+                    0
+                };
+                txn.charge_quota(quota::charge(&quota, bytes, -1)?);
             }
+            if target_gone && !target_had_parent {
+                self.quotas.remove_member(&mut txn, target_id);
+            }
+            self.quotas.retire(&mut txn, target_id);
 
             self.directory_store
                 .unlink_entry(&mut txn, to_dirid, to_name, target_cookie.unwrap());
@@ -487,6 +515,10 @@ impl ZeroFS {
 
         let dir_changed = from_dirid != to_dirid;
         let (now_sec, now_nsec) = get_current_time();
+        if quota::parent_of(&source_inode).is_none() && source_inode.nlink() == 1 {
+            // It gets a parent again below.
+            self.quotas.remove_member(&mut txn, source_inode_id);
+        }
         match &mut source_inode {
             Inode::Directory(d) => {
                 if dir_changed {

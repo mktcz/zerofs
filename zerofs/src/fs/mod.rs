@@ -6,6 +6,7 @@ pub mod key_codec;
 pub mod lock_manager;
 pub mod metrics;
 pub mod permissions;
+pub mod quota;
 pub mod stats;
 pub mod store;
 mod tombstone_cleanup;
@@ -117,6 +118,7 @@ pub struct ZeroFS {
     pub lock_manager: Arc<KeyedLockManager<InodeId>>,
     pub stats: Arc<FileSystemStats>,
     pub global_stats: Arc<FileSystemGlobalStats>,
+    pub quotas: Arc<quota::Quotas>,
     pub flush_coordinator: FlushCoordinator,
     pub write_coordinator: WriteCoordinator,
     /// When set, a client `fsync`/COMMIT returns without forcing a flush to object

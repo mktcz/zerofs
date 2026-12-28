@@ -9,6 +9,7 @@ use crate::dedup::DedupResult;
 use crate::fs::errors::FsError;
 use crate::fs::inode::{Inode, InodeId};
 use crate::fs::permissions::{AccessMode, Credentials, check_access, check_sticky_bit_delete};
+use crate::fs::quota;
 use crate::fs::stats;
 use crate::fs::tracing::FileOperation;
 use crate::fs::types::AuthContext;
@@ -172,6 +173,9 @@ impl ZeroFS {
             None
         };
 
+        let quota = self.quota_of_dir(dirid).await?;
+        let had_parent = quota::parent_of(&file_inode).is_some();
+        let size = file_inode.size();
         match &mut dir_inode {
             Inode::Directory(dir) => {
                 let mut txn = self.db.new_transaction()?;
@@ -363,6 +367,24 @@ impl ZeroFS {
                 if !deferred && (should_always_remove_stats || original_nlink <= 1) {
                     txn.add_stats_delta(file_id, stats::size_delta(file_size.unwrap_or(0), 0), -1);
                 }
+
+                let gone = !deferred && original_nlink <= 1;
+                if deferred && self.open_handle_count(file_id) > 0 {
+                    self.quotas.add_member(&mut txn, file_id, &quota);
+                } else if deferred {
+                    let file = match &file_inode {
+                        Inode::File(file) => Some(file.clone()),
+                        _ => None,
+                    };
+                    self.release(&mut txn, file_id, &quota, size, file).await?;
+                } else {
+                    let bytes = if gone { stats::size_delta(size, 0) } else { 0 };
+                    txn.charge_quota(quota::charge(&quota, bytes, -1)?);
+                }
+                if gone && !had_parent {
+                    self.quotas.remove_member(&mut txn, file_id);
+                }
+                self.quotas.retire(&mut txn, file_id);
 
                 let mutation = LockedMutation::new(txn, inode_guards);
                 self.write_coordinator.commit_locked(mutation).await?;

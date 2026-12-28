@@ -203,6 +203,21 @@ impl RpcClient {
         Ok(())
     }
 
+    pub async fn set_quota(&self, path: &str, max_bytes: u64) -> Result<()> {
+        let request = proto::SetQuotaRequest {
+            path: path.to_string(),
+            max_bytes,
+        };
+
+        self.client
+            .clone()
+            .set_quota(request)
+            .await
+            .map_err(|s| anyhow!("{}", s.message()))?;
+
+        Ok(())
+    }
+
     /// Test helper for the admin create-directory RPC.
     #[cfg(test)]
     pub async fn create_directory(

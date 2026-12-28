@@ -1325,8 +1325,8 @@ impl Filesystem for Fuse9P {
         let identity = UserIdentity::from_request(req);
         let ino = ino.0;
         self.rt.spawn(async move {
-            // statfs is filesystem-wide, so any fid works; fall back to the
-            // caller's root if the given inode isn't tracked.
+            // The inode tells whose quota to show; fall back to the caller's
+            // root if it isn't tracked.
             let fid = match user_fid(&client, &inodes, identity, ino).await {
                 Ok(f) => f,
                 Err(_) => match user_fid(&client, &inodes, identity, FUSE_ROOT).await {
